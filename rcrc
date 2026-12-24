@@ -1,0 +1,4 @@
+# rcm config, see rcrc(5)
+# "./" anchors each pattern to the root of ~/.dotfiles,
+# so config/nvim/README.md and config/nvim/LICENSE are still linked.
+EXCLUDES="./README.md ./LICENSE"
