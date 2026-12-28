@@ -70,6 +70,7 @@ Version-controlled, symlink-deployed, and reproducible on any machine in minutes
 │   ├── claude-sessions     # browse / preview / delete Claude Code sessions
 │   └── kitty-theme         # interactive kitty theme picker
 ├── rcrc                    # → ~/.rcrc  (rcm settings, e.g. excludes)
+├── ssh/                    # SSH config template, copied by hand (see Post-Install)
 ├── tmux.conf               # → ~/.tmux.conf
 ├── zshrc                   # → ~/.zshrc
 └── zshplugin.sh            # → ~/.zshplugin.sh  (installs external OMZ plugins)
@@ -80,6 +81,7 @@ Symlinks are managed by [rcm](https://github.com/thoughtbot/rcm): every file in
 `zshrc` → `~/.zshrc` and `config/nvim/init.lua` → `~/.config/nvim/init.lua`.
 Files are linked one by one (directories are created as real directories), so runtime
 state such as caches and plugin dirs never ends up in the repo.
+Paths listed in `EXCLUDES` in `rcrc` (`README.md`, `LICENSE`, `ssh/`) are skipped.
 
 ## Prerequisites
 
@@ -260,6 +262,43 @@ Then run `fastcat` (alias in `zshrc`) to pick a theme.
 > Applying a theme runs `rm -rf ~/.config/fastfetch` and copies the theme in as plain files.
 > Never clone FastCat inside `~/.config/fastfetch`. To keep a theme you like in this repo,
 > track it afterwards with `mkrc ~/.config/fastfetch`.
+
+**SSH config** — `ssh/config` is a template with placeholders for GitHub, GitLab, and a VPS.
+`rcup` skips it, so copy it by hand:
+
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+cp -i ~/.dotfiles/ssh/config ~/.ssh/config   # -i asks before overwriting
+chmod 600 ~/.ssh/config
+```
+
+Then edit `~/.ssh/config`: replace the placeholders and remove the hosts you don't use.
+
+| Placeholder       | Replace with                                                      |
+| ----------------- | ----------------------------------------------------------------- |
+| `<private-ssh>`   | Path to that host's private key, e.g. `~/.ssh/id_ed25519_github`  |
+| `<nickname-host>` | Any short name for the VPS, e.g. `myvps` (used as `ssh myvps`)    |
+| `<public-ip-vps>` | IP address or domain of the VPS                                   |
+| `<username-vps>`  | Login user on the VPS                                             |
+
+No key yet? Create one per host, then add the `.pub` file to your GitHub / GitLab account
+or to `~/.ssh/authorized_keys` on the VPS:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/<filename> -C "comment"
+```
+
+Test the connections:
+
+```bash
+ssh -T git@github.com
+ssh -T git@gitlab.com
+ssh <nickname-host>
+```
+
+> [!WARNING]
+> Put real values only in `~/.ssh/config`. Keep the placeholders in `ssh/config`, since that
+> file is committed to this repo.
 
 ## Cheat Sheet
 
