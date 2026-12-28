@@ -67,6 +67,7 @@ Version-controlled, symlink-deployed, and reproducible on any machine in minutes
 │   ├── nvim/               # LazyVim starter + custom dashboard
 │   └── starship.toml
 ├── local/bin/              # → ~/.local/bin/  (personal scripts, on $PATH)
+│   ├── claude-sessions     # browse / preview / delete Claude Code sessions
 │   └── kitty-theme         # interactive kitty theme picker
 ├── rcrc                    # → ~/.rcrc  (rcm settings, e.g. excludes)
 ├── tmux.conf               # → ~/.tmux.conf

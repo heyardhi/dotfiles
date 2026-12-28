@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""claude-sessions: browse, preview, and delete Claude Code sessions.
+
+Picks a project (repo) first, then lists its sessions. A session is the
+<uuid>.jsonl transcript plus its <uuid>/ folder under
+~/.claude/projects/<project>/, and deleting it removes both.
+
+Usage:
+  claude-sessions            interactive picker
+  claude-sessions -h         show this help
+
+Env overrides:
+  CLAUDE_CONFIG_DIR          Claude Code data dir (default: ~/.claude)
+
+Note: the transcript format is internal to Claude Code and may change
+between versions. Titles and previews are best-effort.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+PROJECTS_DIR = CLAUDE_DIR / "projects"
+CURRENT_ID = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+ACTIVE_SECS = 120  # a transcript written to this recently may still be open
+
+# -- Colors (only when writing to a terminal) --------------
+if sys.stdout.isatty():
+    RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
+    GREEN, CYAN, YELLOW, RED = "\033[32m", "\033[36m", "\033[33m", "\033[31m"
+else:
+    RESET = BOLD = DIM = GREEN = CYAN = YELLOW = RED = ""
+
+
+# -- Helpers -----------------------------------------------
+def human_size(n):
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024 or unit == "G":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def fmt_time(ts):
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def dir_size(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def clear():
+    if sys.stdout.isatty():
+        print("\033[2J\033[H", end="")
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        print()
+        return "q"
+
+
+def content_text(content):
+    """Return the plain text of a message content (string or block list)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def is_real_prompt(entry, text):
+    """True for prompts the user actually typed (not harness/meta rows)."""
+    if entry.get("isMeta") or entry.get("isSidechain"):
+        return False
+    t = text.lstrip()
+    return bool(t) and not t.startswith(("<command-", "<local-command", "<system-reminder", "<task-notification"))
+
+
+def iter_entries(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+    except OSError:
+        return
+
+
+# -- Data --------------------------------------------------
+def load_session(path):
+    custom = ai = first_prompt = cwd = branch = None
+    prompts = 0
+    for e in iter_entries(path):
+        if not isinstance(e, dict):
+            continue
+        if e.get("customTitle"):
+            custom = e["customTitle"]
+        if e.get("aiTitle"):
+            ai = e["aiTitle"]
+        cwd = cwd or e.get("cwd")
+        branch = branch or e.get("gitBranch")
+        if e.get("type") == "user":
+            text = content_text((e.get("message") or {}).get("content"))
+            if is_real_prompt(e, text):
+                prompts += 1
+                if first_prompt is None:
+                    first_prompt = " ".join(text.split())
+    sid = path.stem
+    folder = path.with_suffix("")
+    st = path.stat()
+    size = st.st_size + (dir_size(folder) if folder.is_dir() else 0)
+    title = custom or ai or (first_prompt[:60] if first_prompt else None)
+    return {
+        "id": sid,
+        "path": path,
+        "folder": folder,
+        "title": title or "(empty)",
+        "prompts": prompts,
+        "cwd": cwd,
+        "branch": branch,
+        "mtime": st.st_mtime,
+        "size": size,
+        "current": sid == CURRENT_ID,
+        "active": time.time() - st.st_mtime < ACTIVE_SECS,
+    }
+
+
+def project_cwd(pdir):
+    """Real project path, read from the first transcript that records it."""
+    for f in sorted(pdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        for e in iter_entries(f):
+            if isinstance(e, dict) and e.get("cwd"):
+                return e["cwd"]
+    return None
+
+
+def load_projects():
+    if not PROJECTS_DIR.is_dir():
+        return []
+    projects = []
+    for pdir in PROJECTS_DIR.iterdir():
+        if not pdir.is_dir():
+            continue
+        files = [f for f in pdir.glob("*.jsonl") if UUID_RE.match(f.stem)]
+        if not files:
+            continue
+        projects.append({
+            "dir": pdir,
+            "name": project_cwd(pdir) or pdir.name,
+            "count": len(files),
+            "mtime": max(f.stat().st_mtime for f in files),
+            "size": sum(f.stat().st_size for f in files),
+        })
+    projects.sort(key=lambda p: p["mtime"], reverse=True)
+    return projects
+
+
+def load_sessions(pdir):
+    files = [f for f in pdir.glob("*.jsonl") if UUID_RE.match(f.stem)]
+    sessions = [load_session(f) for f in files]
+    sessions.sort(key=lambda s: s["mtime"], reverse=True)
+    return sessions
+
+
+# -- Actions -----------------------------------------------
+def preview(s, max_turns=20):
+    lines = [
+        f"{BOLD}{s['title']}{RESET}",
+        f"{DIM}id:      {s['id']}",
+        f"path:    {s['cwd'] or '-'}  ({s['branch'] or 'no branch'})",
+        f"updated: {fmt_time(s['mtime'])}   size: {human_size(s['size'])}   prompts: {s['prompts']}{RESET}",
+        "",
+    ]
+    turns = []
+    for e in iter_entries(s["path"]):
+        if not isinstance(e, dict) or e.get("isSidechain"):
+            continue
+        kind = e.get("type")
+        text = content_text((e.get("message") or {}).get("content")).strip()
+        if kind == "user" and is_real_prompt(e, text):
+            turns.append((f"{CYAN}{BOLD}you ›{RESET}", text))
+        elif kind == "assistant" and text:
+            turns.append((f"{GREEN}{BOLD}claude ›{RESET}", text))
+    if not turns:
+        lines.append(f"{DIM}(no messages){RESET}")
+    else:
+        if len(turns) > max_turns:
+            lines.append(f"{DIM}… {len(turns) - max_turns} earlier messages hidden …{RESET}\n")
+        for who, text in turns[-max_turns:]:
+            if len(text) > 1200:
+                text = text[:1200] + f" {DIM}[…]{RESET}"
+            lines += [who, text, ""]
+    out = "\n".join(lines) + "\n"
+
+    pager = shutil.which("less")
+    if sys.stdout.isatty() and pager:
+        subprocess.run([pager, "-R"], input=out.encode())
+    else:
+        print(out)
+        ask(f"{DIM}[enter] back{RESET} ")
+
+
+def delete_session(s):
+    # Paranoia: only ever remove a UUID-named file/folder inside PROJECTS_DIR.
+    if not UUID_RE.match(s["id"]) or PROJECTS_DIR.resolve() not in s["path"].resolve().parents:
+        raise RuntimeError(f"refusing to delete unexpected path: {s['path']}")
+    if s["folder"].is_dir():
+        shutil.rmtree(s["folder"])
+    s["path"].unlink(missing_ok=True)
+
+
+# -- UI ----------------------------------------------------
+def header(title, sub=""):
+    clear()
+    print(f"{CYAN}{BOLD}🗂  {title}{RESET}  {DIM}{sub}{RESET}\n")
+
+
+def pick_project():
+    msg = ""
+    while True:
+        projects = load_projects()
+        header("Claude Code sessions", f"({PROJECTS_DIR})")
+        if not projects:
+            print(f"{DIM}No sessions found.{RESET}")
+            return None
+        w = len(str(len(projects)))
+        for i, p in enumerate(projects, 1):
+            print(f" {i:>{w}}) {BOLD}{p['name']}{RESET}  "
+                  f"{DIM}{p['count']} session{'s' if p['count'] != 1 else ''} · "
+                  f"{human_size(p['size'])} · {fmt_time(p['mtime'])}{RESET}")
+        print()
+        if msg:
+            print(msg + "\n")
+            msg = ""
+        print(f"{DIM}[number] open project  [q] quit{RESET}")
+        choice = ask("› ")
+        if choice.lower() == "q":
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(projects):
+            if browse_sessions(projects[int(choice) - 1]) == "quit":
+                return None
+        elif choice:
+            msg = f"{RED}✖ Invalid choice: {choice}{RESET}"
+
+
+def browse_sessions(project):
+    msg = ""
+    while True:
+        sessions = load_sessions(project["dir"])
+        header(project["name"], f"({len(sessions)} session{'s' if len(sessions) != 1 else ''})")
+        if not sessions:
+            print(f"{DIM}No sessions left in this project.{RESET}\n")
+        w = len(str(len(sessions)))
+        for i, s in enumerate(sessions, 1):
+            tag = ""
+            if s["current"]:
+                tag = f" {GREEN}{BOLD}● this session{RESET}"
+            elif s["active"]:
+                tag = f" {YELLOW}● active?{RESET}"
+            print(f" {i:>{w}}) {fmt_time(s['mtime'])}  {human_size(s['size']):>6}  "
+                  f"{BOLD}{s['title'][:60]}{RESET}{tag}")
+            print(f" {'':>{w}}  {DIM}{s['id']} · {s['prompts']} prompt{'s' if s['prompts'] != 1 else ''}{RESET}")
+        print()
+        if msg:
+            print(msg + "\n")
+            msg = ""
+        print(f"{DIM}[number] delete  [p number] preview  [b] back  [q] quit{RESET}")
+        choice = ask("› ").lower()
+
+        if choice == "q":
+            return "quit"
+        if choice in ("b", ""):
+            if choice == "b":
+                return "back"
+            continue
+
+        m = re.fullmatch(r"p\s*(\d+)", choice)
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= len(sessions):
+                preview(sessions[n - 1])
+            else:
+                msg = f"{RED}✖ No session #{n}{RESET}"
+            continue
+
+        if not choice.isdigit() or not 1 <= int(choice) <= len(sessions):
+            msg = f"{RED}✖ Invalid choice: {choice}{RESET}"
+            continue
+
+        s = sessions[int(choice) - 1]
+        if s["current"]:
+            msg = f"{RED}✖ That is the session you are running this from. Close it first.{RESET}"
+            continue
+        warn = f"\n  {YELLOW}It was written to in the last {ACTIVE_SECS // 60} min and may still be open.{RESET}" if s["active"] else ""
+        print(f"\n{RED}Delete{RESET} {BOLD}{s['title'][:60]}{RESET} ({s['id']})?{warn}")
+        if ask(f"{DIM}This cannot be undone. [y/N]{RESET} ").lower() != "y":
+            msg = f"{DIM}Cancelled.{RESET}"
+            continue
+        try:
+            delete_session(s)
+            msg = f"{GREEN}✔ Deleted {BOLD}{s['title'][:60]}{RESET}"
+        except (OSError, RuntimeError) as err:
+            msg = f"{RED}✖ {err}{RESET}"
+
+
+def main():
+    if len(sys.argv) > 1:
+        if sys.argv[1] in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        print(f"{RED}✖ Unknown option: {sys.argv[1]} (see --help){RESET}", file=sys.stderr)
+        return 1
+    try:
+        pick_project()
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
