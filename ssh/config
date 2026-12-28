@@ -1,0 +1,19 @@
+# Github
+Host           github.com
+HostName       github.com
+User           heyardhi
+IdentityFile   <private-ssh>
+IdentitiesOnly yes
+
+# Gitlab
+Host           gitlab.com
+HostName       gitlab.com
+User           ardhiharry
+IdentityFile   <private-ssh>
+IdentitiesOnly yes
+
+# VPS
+Host           <nickname-host>
+HostName       <public-ip-vps>
+User           <username-vps>
+IdentityFile   <private-ssh>
