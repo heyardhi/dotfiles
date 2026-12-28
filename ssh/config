@@ -1,14 +1,14 @@
 # Github
 Host           github.com
 HostName       github.com
-User           heyardhi
+User           git
 IdentityFile   <private-ssh>
 IdentitiesOnly yes
 
 # Gitlab
 Host           gitlab.com
 HostName       gitlab.com
-User           ardhiharry
+User           git
 IdentityFile   <private-ssh>
 IdentitiesOnly yes
 
