@@ -134,7 +134,7 @@ alias .4="../../../.."
 alias .5="../../../../.."
 
 # Pacman
-alias pu="sudo pacman -Syu"
+alias pu="paru -Syu"
 alias pi="sudo pacman -S"
 alias pr="sudo pacman -Rns"
 alias ps="pacman -Ss"
